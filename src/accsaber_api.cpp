@@ -23,7 +23,7 @@
 #include "beatsaber-hook/shared/rapidjson/include/rapidjson/writer.h"
 
 #include "UnityEngine/Application.hpp"
-
+// this is just to push v1.0.3 (sorry for the unclean comment)
 namespace AccSaberQLite::API
 {
 
