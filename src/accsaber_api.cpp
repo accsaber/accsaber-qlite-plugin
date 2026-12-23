@@ -1,4 +1,5 @@
 #include "qlite/accsaber_api.hpp"
+#include "qlite/hit_score_visualizer.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -23,7 +24,7 @@
 #include "beatsaber-hook/shared/rapidjson/include/rapidjson/writer.h"
 
 #include "UnityEngine/Application.hpp"
-// this is just to push v1.0.3 (sorry for the unclean comment)
+
 namespace AccSaberQLite::API
 {
 
@@ -143,14 +144,15 @@ namespace AccSaberQLite::API
             long httpCode = 0;
             int curlCode = -1;
             std::string body;
+            std::string replayFor;
 
             bool Ok() const { return curlCode == CURLE_OK && httpCode >= 200 && httpCode < 300; }
         };
 
-        std::vector<std::string> ProtocolHeaders(bool withAuth)
+        std::vector<std::string> ProtocolHeaders(bool withAuth, std::string const &contentType)
         {
             std::vector<std::string> headers{
-                "Content-Type: application/json",
+                "Content-Type: " + contentType,
                 "Accept: application/json",
                 "X-AccSaber-Plugin-Version: " VERSION,
                 "X-AccSaber-Game-Version: " + GameVersion(),
@@ -173,7 +175,8 @@ namespace AccSaberQLite::API
         }
 
         HttpResponse HttpRequest(char const *method, std::string const &path, bool withAuth,
-                                 std::string const *body)
+                                 std::string const *body,
+                                 std::string const &contentType = "application/json")
         {
             HttpResponse response;
             CURL *curl = curl_easy_init();
@@ -183,7 +186,7 @@ namespace AccSaberQLite::API
             std::string url = std::string(BASE_URL) + path;
             std::string userAgent = "AccSaberQLite/" VERSION " (BeatSaber " + GameVersion() + "; Quest)";
             curl_slist *headers = nullptr;
-            for (auto const &line : ProtocolHeaders(withAuth))
+            for (auto const &line : ProtocolHeaders(withAuth, contentType))
             {
                 headers = curl_slist_append(headers, line.c_str());
             }
@@ -205,6 +208,9 @@ namespace AccSaberQLite::API
 
             response.curlCode = static_cast<int>(curl_easy_perform(curl));
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.httpCode);
+            curl_header *replayFor;
+            if (curl_easy_header(curl, "X-AccSaber-Replay-For", 0, CURLH_HEADER, -1, &replayFor) == CURLHE_OK)
+                response.replayFor = replayFor->value;
 
             curl_slist_free_all(headers);
             curl_easy_cleanup(curl);
@@ -430,6 +436,8 @@ namespace AccSaberQLite::API
                 writer.Key("hmd");
                 writer.String(payload.hmd.c_str(), payload.hmd.size());
             }
+            writer.Key("timeSet");
+            writer.String(payload.timeSet.c_str(), payload.timeSet.size());
             writer.Key("modifierCodes");
             writer.StartArray();
             for (auto const &code : payload.modifierCodes)
@@ -439,8 +447,99 @@ namespace AccSaberQLite::API
             writer.EndArray();
             writer.Key("partial");
             writer.Bool(payload.partial);
+            auto writeInt = [&writer](char const *key, long value)
+            {
+                writer.Key(key);
+                writer.Int64(value);
+            };
+            auto writeFloat = [&writer](char const *key, float value)
+            {
+                writer.Key(key);
+                writer.Double(value);
+            };
+            writeInt("totalNotes", payload.totalNotes);
+            writeInt("endType", static_cast<int>(payload.endType));
+            writeFloat("finishedTime", payload.finishedTime);
+            writer.Key("noteInfo");
+            writer.StartArray();
+            for (auto const &note : payload.noteInfo)
+            {
+                writer.StartObject();
+                writeInt("scoreType", static_cast<int>(note.scoreType));
+                writeInt("hand", note.hand);
+                writeInt("maxScore", note.maxScore);
+                writeFloat("beat", note.beat);
+                writeInt("posX", note.posX);
+                writeInt("posY", note.posY);
+                if (note.cutInfo.has_value())
+                {
+                    writer.Key("cutInfo");
+                    writer.StartObject();
+                    writeInt("preSwingValue", note.cutInfo->preSwingValue);
+                    writeInt("preSwingMax", note.cutInfo->preSwingMax);
+                    writeInt("accValue", note.cutInfo->accValue);
+                    writeInt("postSwingValue", note.cutInfo->postSwingValue);
+                    writeInt("postSwingMax", note.cutInfo->postSwingMax);
+                    writeFloat("offset", note.cutInfo->offset);
+                    writeFloat("angle", note.cutInfo->angle);
+                    writeFloat("preSwingAngle", note.cutInfo->preSwingAngle);
+                    writeFloat("postSwingAngle", note.cutInfo->postSwingAngle);
+                    writeInt("timing", note.cutInfo->timing);
+                    writeInt("speed", note.cutInfo->speed);
+                    writer.EndObject();
+                }
+                writer.EndObject();
+            }
+            writer.EndArray();
+            writer.Key("wallInfo");
+            writer.StartArray();
+            for (auto const &wall : payload.wallInfo)
+            {
+                writer.StartObject();
+                writeFloat("beat", wall.beat);
+                writeInt("posX", wall.posX);
+                writeInt("posY", wall.posY);
+                writeInt("width", wall.width);
+                writer.EndObject();
+            }
+            writer.EndArray();
+            writer.Key("pauseInfo");
+            writer.StartArray();
+            for (auto const &pause : payload.pauseInfo)
+            {
+                writer.StartObject();
+                writeFloat("time", pause.time);
+                writeFloat("duration", pause.duration);
+                writer.EndObject();
+            }
+            writer.EndArray();
             writer.EndObject();
             return buffer.GetString();
+        }
+
+        void UploadReplay(Replay::Recording const &recording, std::string const &endedAt)
+        {
+            std::string replay = Replay::Encode(recording, HitScoreVisualizer::ReadSelectedConfig());
+            while (!needsRelogin)
+            {
+                HttpResponse response = HttpRequest("PUT", "/users/me/plays/" + endedAt + "/replay", true,
+                                                    &replay, "application/octet-stream");
+                if (response.Ok())
+                {
+                    PaperLogger.info("Replay uploaded");
+                    return;
+                }
+                if (response.httpCode == 401)
+                {
+                    RefreshSession([](bool) {});
+                }
+                else if (response.httpCode >= 400 && response.httpCode < 500 && response.httpCode != 429)
+                {
+                    PaperLogger.warn("Replay upload rejected (http {})", response.httpCode);
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::minutes(5));
+            }
         }
 
         void AttemptSubmit(std::shared_ptr<ScorePayload> payload, int attemptsLeft, bool refreshed,
@@ -455,6 +554,8 @@ namespace AccSaberQLite::API
                         {
                             PaperLogger.info("Score submitted for difficulty {}", payload->mapDifficultyId);
                             onDone(true);
+                            if (!response.replayFor.empty())
+                                UploadReplay(payload->replay, response.replayFor);
                             return;
                         }
                         if (response.httpCode == 401 && !refreshed)
@@ -477,6 +578,7 @@ namespace AccSaberQLite::API
                         {
                             PaperLogger.warn("Submit rejected as duplicate nonce");
                             onDone(false);
+                            UploadReplay(payload->replay, payload->timeSet);
                             return;
                         }
                         if (response.httpCode == 429 && attemptsLeft > 0)
@@ -497,6 +599,8 @@ namespace AccSaberQLite::API
                         PaperLogger.error("Submit failed (http {} curl {})", response.httpCode,
                                         response.curlCode);
                         onDone(false);
+                        if (response.curlCode == CURLE_OK)
+                            UploadReplay(payload->replay, payload->timeSet);
                     });
         }
 
